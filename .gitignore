@@ -1,0 +1,9 @@
+.env
+*.db
+*.sqlite
+*.session
+venv/
+.venv/
+__pycache__/
+*.pyc
+testar_sessao.py
