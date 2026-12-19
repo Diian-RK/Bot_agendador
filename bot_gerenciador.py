@@ -6,13 +6,16 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 from dotenv import load_dotenv
 
-from telethon import TelegramClient
-from telethon.sessions import StringSession
+
 from telethon.errors import (
     SessionPasswordNeededError,
     FloodWaitError,
     AuthKeyUnregisteredError,
+    ChatWriteForbiddenError,
 )
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import (
@@ -31,10 +34,14 @@ import database
 env_path = Path(__file__).parent / ".env"
 load_dotenv(dotenv_path=env_path)
 
-API_ID = int(os.getenv("API_ID"))
+API_ID_RAW = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
+if not API_ID_RAW or not API_HASH or not BOT_TOKEN:
+    raise RuntimeError("Erro de configuração: API_ID, API_HASH e BOT_TOKEN precisam estar definidos no .env")
+
+API_ID = int(API_ID_RAW)
 FUSO_BR = ZoneInfo("America/Sao_Paulo")
 LIMITE_AGENDAMENTOS_FREE = 5
 TIMEOUT_LOGIN_SEGUNDOS = 180
@@ -439,19 +446,25 @@ async def cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --- MOTOR DE DISPARO AUTOMÁTICO ---
-async def verificar_e_disparar():
+async def verificar_e_disparar(application):
     await limpar_logins_expirados()
 
     agora_dt = datetime.now(FUSO_BR)
     horario_atual = agora_dt.strftime("%H:%M")
     tarefas = database.buscar_agendamentos_para_disparo(horario_atual, agora_dt)
 
-    for ag_id, destino_id, mensagem, freq, session_str in tarefas:
+    for tarefa in tarefas:
+        ag_id, destino_id, mensagem, freq, session_str = tarefa
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
         try:
             await client.connect()
-            await client.get_dialogs(limit=20)
-            await client.send_message(destino_id, mensagem)
+            try:
+                await client.send_message(destino_id, mensagem)
+            except ValueError:
+                # Só busca diálogos se o Telethon não tiver a entidade em cache
+                await client.get_dialogs(limit=20)
+                await client.send_message(destino_id, mensagem)
+
             print(f"[{horario_atual}] Agendamento #{ag_id} ({freq}) enviado para {destino_id}")
 
             if freq in ("uma_vez", "data_especifica"):
@@ -459,6 +472,13 @@ async def verificar_e_disparar():
                 print(f"[{horario_atual}] Agendamento #{ag_id} encerrado automaticamente.")
 
             await asyncio.sleep(0.5)
+
+        except ChatWriteForbiddenError:
+            print(f"[{horario_atual}] Grupo fechado no agendamento #{ag_id} (destino {destino_id}).")
+            if freq in ("uma_vez", "data_especifica"):
+                database.desativar_agendamento(ag_id)
+            # Se quiser notificar o usuário no privado, basta garantir que buscar_agendamentos_para_disparo retorne user_id
+            # e chamar: await application.bot.send_message(chat_id=user_id, text="Não foi possível enviar: o grupo está fechado.")
 
         except FloodWaitError as e:
             print(f"[{horario_atual}] FloodWait no agendamento #{ag_id}: aguardar {e.seconds}s")
@@ -483,7 +503,15 @@ async def post_init(application):
     ])
 
     scheduler = AsyncIOScheduler(timezone=FUSO_BR)
-    scheduler.add_job(verificar_e_disparar, "cron", second=0)
+    scheduler.add_job(
+        verificar_e_disparar,
+        "cron",
+        second=0,
+        args=[application],
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=30,
+    )
     scheduler.start()
     print("Agendador (APScheduler) iniciado no horário de Brasília!")
 
